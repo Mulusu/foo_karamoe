@@ -7,28 +7,22 @@ namespace foo_karamoe {
         // Make temp folder
         const std::string dirPath = core_api::get_profile_path() + fileDir;
         auto fs = filesystem::get(dirPath.c_str());
-        if (fs->directory_exists(dirPath.c_str(), fb2k::noAbort)) {
-            fs->remove_directory_content(dirPath.c_str(), fb2k::noAbort);
+        if (fs->directory_exists(dirPath.c_str(), fb2k::mainAborter())) {
+            fs->remove_directory_content(dirPath.c_str(), fb2k::mainAborter());
         }
         else {
-            fs->make_directory(dirPath.c_str(), fb2k::noAbort);
+            fs->make_directory(dirPath.c_str(), fb2k::mainAborter());
         }
     }
 
 
-    bool KaramoeService::write_to_disk(file::ptr &sourceFile, std::string &path) {
-        try {
-            t_filesize size = sourceFile->get_size(fb2k::noAbort);
-            file::ptr targetFile;
-            filesystem::g_open_write_new(targetFile, path.c_str(), fb2k::noAbort);
-            targetFile->resize(size, fb2k::noAbort);
-            sourceFile->g_transfer_file(sourceFile, targetFile, fb2k::noAbort);
-            return true;
-        }
-        catch (const std::exception& e) {
-            console::print("Error dumping file: ", e.what());
-            return false;
-        }
+    void KaramoeService::write_to_disk(file::ptr &sourceFile, std::string &path) {
+        file::ptr targetFile;
+        auto fs = filesystem::get(path.c_str());
+        fs->open(targetFile, path.c_str(), filesystem::open_mode_write_new, fb2k::mainAborter());
+        const t_filesize size = sourceFile->get_size(fb2k::mainAborter());
+        targetFile->resize(size, fb2k::mainAborter());
+        file::g_transfer_file(sourceFile, targetFile, fb2k::mainAborter());
     }
 
     nlohmann::json KaramoeService::search(const std::string& query) {
@@ -40,21 +34,19 @@ namespace foo_karamoe {
             url_encode("," + Collection::shitpost) +
             url_encode("," + Collection::west);
         std::string url = KaramoeUrl::api + "karas/search?" + filter + "&" + collections;
-        file::ptr data = http_get(url, fb2k::noAbort);
+        file::ptr data = http_get(url, fb2k::mainAborter());
         pfc::string8 result;
-        data->read_string_raw(result, fb2k::noAbort);
+        data->read_string_raw(result, fb2k::mainAborter());
         nlohmann::json json_data = nlohmann::json::parse(result.toString());
         if (json_data.contains("content")) {
             std::vector<nlohmann::json> content = json_data["content"];
             return content;
         }
-        console::print("Error with search results: %{public}s", result);
-        return nullptr;
+        throw std::runtime_error("Misformed json response received from karamoe server");
     }
 
     std::vector<Kara*> KaramoeService::parse_karas(nlohmann::json& search_results) {
         std::vector<Kara*> results;
-
         for (nlohmann::json song : search_results) {
             Kara* kara = new Kara;
             try {
@@ -138,9 +130,15 @@ namespace foo_karamoe {
  
 
     file::ptr KaramoeService::http_get(std::string &url, abort_callback& p_abort) {
-        http_request::ptr req = http_client::get()->create_request("GET");
-        file::ptr data = req->run(url.c_str(), p_abort);
-        return data;
+        try {
+            http_request::ptr req = http_client::get()->create_request("GET");
+            file::ptr data = req->run(url.c_str(), p_abort);
+            return data;
+        }
+        catch (std::exception& e) {
+            std::string error(e.what());
+            throw std::runtime_error("Network error: " + error);
+        }
     }
 
 
@@ -256,9 +254,9 @@ namespace foo_karamoe {
     void KaramoeService::write_tags(file_info_impl &info, std::string &filepath) {
         service_ptr_t<input_info_writer> writer;
         file::ptr tagFile;
-        input_entry::g_open_for_info_write(writer, tagFile, filepath.c_str(), fb2k::noAbort);
-        writer->set_info(0, info, fb2k::noAbort);
-        writer->commit(fb2k::noAbort);
+        input_entry::g_open_for_info_write(writer, tagFile, filepath.c_str(), fb2k::mainAborter());
+        writer->set_info(0, info, fb2k::mainAborter());
+        writer->commit(fb2k::mainAborter());
     }
 
     std::pair<file::ptr, file::ptr> KaramoeService::download_files(const Kara &kara) {
@@ -266,10 +264,10 @@ namespace foo_karamoe {
         std::string mediaUrl = !use_hs ? KaramoeUrl::media_dl + kara.at(MEDIAFILE) : KaramoeUrl::hardsub_dl + kara.at(HS_MEDIAFILE);
         std::string lyricUrl = KaramoeUrl::lyric_dl + kara.at(SUBFILE);
 
-        file::ptr media = http_get(mediaUrl, fb2k::noAbort);
+        file::ptr media = http_get(mediaUrl, fb2k::mainAborter());
         file::ptr lyrics = nullptr;
         if (!use_hs) {
-            lyrics = http_get(lyricUrl, fb2k::noAbort);
+            lyrics = http_get(lyricUrl, fb2k::mainAborter());
         }
         return std::make_pair(media, lyrics);
     }

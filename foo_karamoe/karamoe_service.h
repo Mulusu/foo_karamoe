@@ -66,7 +66,7 @@ namespace foo_karamoe {
 		std::pair<std::string, std::string> prepare_files(const Kara &kara);
 		file_info_impl queue_file(const Kara &kara, std::string& file_path);
 		std::pair<file::ptr, file::ptr> download_files(const Kara &kara);
-		bool write_to_disk(file::ptr &sourceFile, std::string &path);
+		void write_to_disk(file::ptr &sourceFile, std::string &path);
 		void write_tags(file_info_impl &info, std::string &filepath);
 
 	private:

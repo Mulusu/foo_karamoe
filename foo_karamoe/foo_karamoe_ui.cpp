@@ -54,7 +54,7 @@ namespace foo_karamoe {
     private:
         KaramoeService* m_service;
         ui_element_instance_callback::ptr m_callback;
-        ui_element_config::ptr m_config;
+        ui_element_config::ptr m_config = nullptr;
         SearchStatus m_searchStatus;
         CEditWithButtons m_edit;
         CListControlFb2kColors<CListControlSimple> m_list;
@@ -90,7 +90,7 @@ namespace foo_karamoe {
             m_service = new KaramoeService();
             m_searchStatus = Idle;
             m_callback = callback;
-            if (get_configuration() == NULL) {
+            if (get_configuration() == nullptr) {
                 // Set empty config, so position in layout can be saved by foobar
                 set_configuration(g_get_default_configuration());
             }
@@ -185,10 +185,9 @@ namespace foo_karamoe {
 
 
         void SetSearchStatus(SearchStatus status) {
-            m_searchStatus = status;
-
             // Update UI from main thread
-            fb2k::inMainThread([this] {
+            fb2k::inMainThread([this, status] {
+                m_searchStatus = status;
                 if (m_searchStatus > 0xFFFF) {
                     wchar_t offset = m_searchStatus - 0x10000;
                     wchar_t high = ((offset >> 10) + 0xD800);
@@ -246,30 +245,39 @@ namespace foo_karamoe {
         void queue_kara(Kara* selected) {
             Kara kara = *selected;
             // Queueing involves downloading the files --> do in worker thread
-            fb2k::inWorkerThread([this, kara] {
+            fb2k::inWorkerThread([this, kara = std::move(kara)] {
+                try {
+                    SetSearchStatus(Filing);
+                    std::pair<std::string, std::string> paths = m_service->prepare_files(kara);
+                    file_info_impl info = m_service->queue_file(kara, paths.first);
 
-                SetSearchStatus(Filing);
-                std::pair<std::string, std::string> paths = m_service->prepare_files(kara);
-                file_info_impl info = m_service->queue_file(kara, paths.first);
+                    // Download files if they don't yet exist
+                    if (!filesystem::g_exists(paths.first.c_str(), fb2k::mainAborter()) || (!paths.second.empty() && !filesystem::g_exists(paths.second.c_str(), fb2k::mainAborter()))) {
 
-                // Download files if they don't yet exist
-                if (!filesystem::g_exists(paths.first.c_str(), fb2k::noAbort) || (!paths.second.empty() && !filesystem::g_exists(paths.second.c_str(), fb2k::noAbort))) {
+                        SetSearchStatus(Network);
+                        std::pair<file::ptr, file::ptr> files = m_service->download_files(kara);
 
-                    SetSearchStatus(Network);
-                    std::pair<file::ptr, file::ptr> files = m_service->download_files(kara);
+                        SetSearchStatus(Save);
+                        m_service->write_to_disk(files.first, paths.first);
+                        if (!paths.second.empty()) {
+                            m_service->write_to_disk(files.second, paths.second);
+                        }
 
-                    SetSearchStatus(Save);
-                    m_service->write_to_disk(files.first, paths.first);
-                    if (!paths.second.empty()) {
-                        m_service->write_to_disk(files.second, paths.second);
+                        // Lastly, write the already calculated metadata to the actual file
+                        m_service->write_tags(info, paths.first);
                     }
 
-                    // Lastly, write the already calculated metadata to the actual file
-                    m_service->write_tags(info, paths.first);
+                    SetSearchStatus(Done);
                 }
-                
-                SetSearchStatus(Done);
-                });
+                catch (const exception_aborted&) {
+                    // Do nothing, foobar shutdown 
+                }
+                catch (std::exception& e) {
+                    std::string error(e.what());
+                    console::print("Error queueing kara ", e.what());
+                    ShowErrorMessage("Queueing song '" + kara.at(NAME) + "' failed:\n" + error + "\nRemove it from queue if it was added and potentially try again.");
+                }
+            });
         }
 
 
@@ -278,40 +286,68 @@ namespace foo_karamoe {
             std::string query = uGetWindowText(m_edit).toString();
             ClearResultList();
             // Might take a moment to work, queue to worker thread to not freeze UI
-            fb2k::inWorkerThread([this, query] {
+            fb2k::splitTask([this, query]() {
                 try {
                     SetSearchStatus(Network);
                     nlohmann::json search_results = m_service->search(query);
-
+              
                     SetSearchStatus(Parsing);
                     std::vector<Kara*> results = m_service->parse_karas(search_results);
 
-                    for (Kara* kara : results) {
-                        AddResultRow(kara);
-                    }
+                    AddResultRows(std::move(results));
                     SetSearchStatus(Done);
                 }
-                catch (std::exception e) {
+                catch (const exception_aborted&) {
+                    // Operation was aborted --> Foobar might be shutting down, do not update UI!
+                }
+                catch (std::exception &e) {
                     SetSearchStatus(Error);
-                    // TODO: error message popup?
                     console::print("Error getting karamoe search results: ", e.what());
+                    std::string error(e.what());
+                    ShowErrorMessage("Search failed:\n" + error);
                 }
             });
             return 0;
         }
 
 
-        void AddResultRow(Kara* kara) {
+        void AddResultRows(std::vector<Kara*> karas) {
             // Altering UI, better do it in main
-            fb2k::inMainThread([this, kara] {
-                size_t rowIndex = m_list.InsertItem(m_list.GetItemCount());
-                for (unsigned int i = 0; i < rows.size(); i++) {
-                    ResultCol row = rows[i];
-                    std::string value = (*kara)[row.m_field];
-                    m_list.SetItemText(rowIndex, i, value.c_str());
+            fb2k::inMainThread([this, karas = std::move(karas)] {
+                m_list.SetRedraw(FALSE); // No point redrawing until all the data is added
+                try {
+                    int row = m_list.GetItemCount();
+                    for (Kara* kara : karas) {
+                        size_t rowIndex = m_list.InsertItem(row);
+                        for (unsigned int i = 0; i < rows.size(); i++) {
+                            ResultCol row = rows[i];
+                            std::string value = (*kara)[row.m_field];
+                            m_list.SetItemText(rowIndex, i, value.c_str());
+                        }
+                        m_list.SetItemUserData(rowIndex, (size_t)kara);
+                        row += 1;
+                    }
+                } catch(std::exception &e) {
+                    console::print("Error adding results to list", e.what());
+                    this->SetSearchStatus(Error);
+                    std::string error(e.what());
+                    ShowErrorMessage("Error adding search results to the UI:\n" + error);
                 }
-                m_list.SetItemUserData(rowIndex, (size_t)kara);
-                });
+                m_list.SetRedraw(TRUE);  // Enable redraw even in case of errors
+                m_list.Invalidate();  // Request redraw
+            });
+        }
+
+        void ShowErrorMessage(std::string msg) {
+            SetSearchStatus(Error);
+            fb2k::inMainThread([msg]() {
+                popup_message_v3::query_t q;
+                q.title = "Karamoe made an oopsie!";
+                q.icon = popup_message_v3::iconError;
+                q.msg = msg.c_str();
+                q.buttons = popup_message_v3::buttonOK;
+                q.show();
+            });
         }
     };
 
